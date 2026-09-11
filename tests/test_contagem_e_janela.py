@@ -103,7 +103,11 @@ def test_betabinom_faixa_cresce_com_o_denominador():
 
 
 def test_betabinom_denominador_zero_nao_quebra():
-    assert cc._betabinom_channel_se([1, 2], [10, 10], 0) == ([0.0] * 5, 0.0, 0.0)
+    # v0.4.0: sem denominador (SE futura) o limiar sai vazio, mas os parâmetros
+    # valem -- até a v0.3.2 saíam a = b = 0 e o rebuild herdava o limiar zero.
+    qs, a, b = cc._betabinom_channel_se([1, 2], [10, 10], 0)
+    assert qs == [0.0] * 5
+    assert a > 0 and b > 0
 
 
 def test_betabinom_sem_casos_devolve_zeros():

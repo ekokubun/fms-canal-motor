@@ -95,7 +95,7 @@ def _betabinom_channel_se(k_train, n_train, n_mon):
     k = np.asarray(k_train, dtype=float)
     n = np.asarray(n_train, dtype=float)
     n_mon = int(round(float(n_mon)))
-    if n.sum() <= 0 or n_mon <= 0:
+    if n.sum() <= 0:
         return [0.0] * 5, 0.0, 0.0
     ph = k.sum() / n.sum()
     if ph <= 0:
@@ -107,6 +107,10 @@ def _betabinom_channel_se(k_train, n_train, n_mon):
     extra = max(v_obs - v_bin, 1e-12)                 # sobredispersão entre anos
     s_tot = float(np.clip(ph * (1 - ph) / extra - 1.0, 0.5, 1e6))
     a, b = ph * s_tot, (1 - ph) * s_tot
+    if n_mon <= 0:
+        # v0.4.0: SE sem denominador (futura) devolve limiar vazio, mas os parâmetros
+        # valem -- até a v0.3.2 saíam a = b = 0 e o rebuild herdava o limiar zero.
+        return [0.0] * 5, a, b
     qs = [float(_scipy_betabinom.ppf(q, n_mon, a, b)) for q in QUANTILES]
     return qs, a, b
 FALLBACK_SHAPE = 0.1     # para SE com todos os anos = 0
@@ -413,6 +417,59 @@ def detectar_se_incompleta(df, col_se, col_ano, col_casos, col_data=None):
 
 # ── Pipeline principal ────────────────────────────────────────────────
 
+# ── v0.4.0: nível que acompanha tendência e degrau (PROTOCOLO_V040.md) ─────
+# Chaves da avaliação (PROTOCOLO_recalibracao_canal.md): D0 = as duas desligadas,
+# D1 = só DENOM_SEM_ARBO, D2 = as duas. Padrão desligado: comportamento da v0.3.9.
+DENOM_SEM_ARBO = _os.getenv('CANAL_DENOM_SEM_ARBO', '0') == '1'
+AJUSTE_NIVEL   = _os.getenv('CANAL_AJUSTE_NIVEL', '0') == '1'
+NIVEL_RAZAO_MAX = 1.5            # agravo "estável": max/min dos níveis anuais da base
+NIVEL_G_MIN, NIVEL_G_MAX = 0.80, 1.25   # crescimento anual permitido na projeção
+_ARBO_RE = _re.compile(r'(?i)^(A9[0-2])|dengue|chikung|zika|arbov')
+
+
+def _contem_arbovirose(nome):
+    """Canal cujo numerador inclui arbovirose (A90-A92): dengue e afins, os CID
+    A90-A92 e o capítulo I. Esses continuam com o denominador total."""
+    return bool(_ARBO_RE.search(str(nome))) or str(nome).startswith('I - ')
+
+
+def _tipo_denominador(nome, denom, denom_ex):
+    """None = contagem; 'total' = proporção sobre todas as linhas; 'sem_arbo' =
+    proporção sobre as linhas sem A90-A92 (a dengue de 2024-25 inflava o total e
+    rebaixava a fração de todo o resto)."""
+    if nome == 'Todos os atendimentos' or not denom or not USAR_PROPORCAO:
+        return None
+    if _contem_arbovirose(nome) or not denom_ex or not DENOM_SEM_ARBO:
+        return 'total'
+    return 'sem_arbo'
+
+
+def _fatores_nivel(matrix, denominadores, train_years, all_se, mon_year):
+    """Fator por ano-base que leva a fração daquele ano ao nível-alvo do ano
+    monitorado: o próprio nível se o ano está na base; senão o último nível-base
+    projetado pelo crescimento anual g (limitado). Só em agravo estável
+    (max/min dos níveis <= NIVEL_RAZAO_MAX); senão devolve 1 -- não se extrapola
+    epidemia."""
+    L = {}
+    for y in train_years:
+        k = sum(matrix.get((y, s), 0) for s in all_se)
+        n = sum(denominadores.get((y, s), 0) for s in all_se)
+        L[y] = k / n if n > 0 else 0.0
+    ys = sorted(train_years)
+    um = {y: 1.0 for y in train_years}
+    if len(ys) < 2 or min(L.values()) <= 0 or max(L.values()) / min(L.values()) > NIVEL_RAZAO_MAX:
+        return um
+    g = (L[ys[-1]] / L[ys[0]]) ** (1.0 / (len(ys) - 1))
+    g = min(max(g, NIVEL_G_MIN), NIVEL_G_MAX)
+    if mon_year in L:
+        alvo = L[mon_year]
+    elif mon_year > ys[-1]:
+        alvo = L[ys[-1]] * g ** (mon_year - ys[-1])
+    else:
+        return um
+    return {y: alvo / L[y] for y in train_years}
+
+
 def compute_endemic_channel(
     df_agg,
     populations,
@@ -422,7 +479,9 @@ def compute_endemic_channel(
     use_mle=True,
     monitor_year=None
 ,
-        denominadores=None):
+        denominadores=None,
+        ajuste_nivel=False,
+        denominador_tipo=None):
     """
     Computa canal endêmico para um agravo.
 
@@ -500,6 +559,9 @@ def compute_endemic_channel(
 
         channel_se = []
         params_se = []
+        # v0.4.0: cada ano-base reescalado para o nível-alvo do ano monitorado.
+        fator = (_fatores_nivel(matrix, denominadores, train_years, all_se, mon_year)
+                 if (denominadores is not None and ajuste_nivel) else {})
 
         for s in all_se:
             # Janela de SE vizinhas: com 3 anos-base a SE isolada dá 3 observações, e
@@ -516,7 +578,7 @@ def compute_endemic_channel(
             cases_train, exp_train = [], []
             for v in vizinhas:
                 for y in train_years:
-                    cases_train.append(matrix.get((y, v), 0))
+                    cases_train.append(matrix.get((y, v), 0) * fator.get(y, 1.0))
                     exp_train.append(exposures.get(y, 1.0))
 
             # Exposição do ano monitorado
@@ -582,6 +644,8 @@ def compute_endemic_channel(
     return {
         'agravo': agravo_name,
         'familia':         'proporcao' if denominadores is not None else 'contagem',
+        'denominador':     denominador_tipo,
+        'ajuste_nivel':    bool(ajuste_nivel and denominadores is not None),
         'years': [int(y) for y in years],
         'se_list': [int(s) for s in all_se],
         'populations': {str(k): int(v) for k, v in populations.items()},
@@ -596,7 +660,8 @@ def compute_endemic_channel(
 
 # ── Helpers para pipeline incremental ────────────────────────────────
 
-def _save_channel_state(all_channels, path, base_hist_years, mon_year, denominador=None):
+def _save_channel_state(all_channels, path, base_hist_years, mon_year, denominador=None,
+                        denominador_ex=None):
     """Salva params congelados (shape/rate/thresholds + raw histórico) para runs incrementais.
 
     Chamado apenas no run completo (janeiro / primeiro run).
@@ -611,6 +676,9 @@ def _save_channel_state(all_channels, path, base_hist_years, mon_year, denominad
         # histórico os limiares beta-binomiais não podem ser refeitos.
         'denominador_linhas': {f'{a}-{w}': int(v)
                                for (a, w), v in (denominador or {}).items()},
+        # v0.4.0: denominador sem arbovirose (A90-A92)
+        'denominador_linhas_sem_arbo': {f'{a}-{w}': int(v)
+                                        for (a, w), v in (denominador_ex or {}).items()},
         'channels': {}
     }
     for name, ch in all_channels.items():
@@ -620,6 +688,7 @@ def _save_channel_state(all_channels, path, base_hist_years, mon_year, denominad
         state['channels'][name] = {
             'agravo':   ch['agravo'],
             'familia':  ch.get('familia', 'contagem'),
+            'denominador': ch.get('denominador'),
             'se_list':  ch['se_list'],
             'channels': ch['channels'],   # thresholds P10-P90 por SE — CONGELADOS
             'params':   ch['params'],     # shape/rate por SE — CONGELADOS
@@ -699,8 +768,10 @@ def _rebuild_from_state(state_ch, new_obs_df, populations, mon_year, denominador
     _params_all = state_ch.get('params', {}) or {}
     _ordem = [str(mon_year)] + [k for k in _params_all if k != str(mon_year)]
 
-    def _par_valido(i):
-        for k in _ordem:
+    def _par_valido(i, pref=None):
+        # v0.4.0: cada ano usa os PRÓPRIOS parâmetros (o nível-alvo difere por ano);
+        # na falta, os do ano monitorado, depois qualquer outro válido.
+        for k in ([pref] if pref else []) + [k for k in _ordem if k != pref]:
             lst = _params_all.get(k) or []
             pr = (lst[i] or {}) if i < len(lst) else {}
             if pr.get('shape') and pr.get('rate'):
@@ -716,7 +787,7 @@ def _rebuild_from_state(state_ch, new_obs_df, populations, mon_year, denominador
         if _familia == 'proporcao' and denominadores is not None and _par:
             frozen_y = []
             for i, s in enumerate(se_list):
-                pr = _par[i] if i < len(_par) else {}
+                pr = _par_valido(i, str(y))
                 a_, b_ = pr.get('shape'), pr.get('rate')
                 n_ = denominadores.get((y, s), 0)
                 if not a_ or not b_ or not n_:
@@ -6690,6 +6761,23 @@ def run_pipeline(input_file, populations, output_file,
         except Exception as _e:
             print(f"   ⚠ denominador histórico indisponível no state: {_e}")
     print(f"   denominador de proporção: {len(_denom)} pares (ano, SE)")
+    # v0.4.0: denominador sem arbovirose (A90-A92) para os canais que não a contêm.
+    _denom_ex = {}
+    if len(df_proc) and 'cid_codigo' in df_proc.columns:
+        _arbo = df_proc['cid_codigo'].astype(str).str.match(r'A9[0-2]')
+        for (_a, _s_), _v in df_proc[~_arbo].groupby(['ano_epi', 'semana_epi']).size().items():
+            if 1 <= int(_s_) <= MAX_SE:
+                _denom_ex[(int(_a), int(_s_))] = int(_v)
+    if _incremental and _channel_state_path.exists():
+        try:
+            with open(_channel_state_path, encoding='utf-8') as _f:
+                _st = json.load(_f)
+            for _key, _v in (_st.get('denominador_linhas_sem_arbo') or {}).items():
+                _a_, _w_ = _key.split('-')
+                _denom_ex.setdefault((int(_a_), int(_w_)), int(_v))
+        except Exception as _e:
+            print(f"   ⚠ denominador sem arbovirose indisponível no state: {_e}")
+    print(f"   denominador sem arbovirose: {len(_denom_ex)} pares (ano, SE)")
 
     print(f"[3/5] Verificando completude da última SE...")
     # A completude da última semana é propriedade da EXTRAÇÃO, não do agravo: ou a
@@ -6751,8 +6839,10 @@ def run_pipeline(input_file, populations, output_file,
                                          'casos': pd.Series(dtype=int)})
                 output_name = state_name
 
+            _den_ch = (_denom_ex if (state_ch.get('denominador') == 'sem_arbo' and _denom_ex)
+                       else _denom)
             ch = _rebuild_from_state(state_ch, agg_2026, populations, _mon_year,
-                                     denominadores=_denom)
+                                     denominadores=_den_ch)
             if ch is not None:
                 all_channels[output_name] = ch
 
@@ -6785,12 +6875,15 @@ def run_pipeline(input_file, populations, output_file,
                 print(f"   ⚡ Novo agravo '{rname}' — computando (só o ano monitorado)...")
             agg_df = agg_df[~agg_df['ano'].isin(EXCLUDED_YEARS)].copy()
             if len(agg_df) > 0:
+                _tipo = _tipo_denominador(rname, _denom, _denom_ex)
                 ch = compute_endemic_channel(
                     agg_df, populations, agravo_name=rname,
                     leave_one_out=False, base_hist_years=_base_novos,
                     use_mle=True, monitor_year=_mon_year,
-                    denominadores=(None if rname == 'Todos os atendimentos'
-                                   or not _denom or not USAR_PROPORCAO else _denom))
+                    denominadores=(None if _tipo is None else
+                                   (_denom if _tipo == 'total' else _denom_ex)),
+                    ajuste_nivel=(_tipo == 'sem_arbo' and AJUSTE_NIVEL),
+                    denominador_tipo=_tipo)
                 all_channels[rname] = ch
 
         print(f"   {len(all_channels)} canais atualizados (sem MLE/MC — params congelados)")
@@ -6804,6 +6897,7 @@ def run_pipeline(input_file, populations, output_file,
             if len(years_available) < 1:
                 continue
 
+            _tipo = _tipo_denominador(name, _denom, _denom_ex)
             ch = compute_endemic_channel(
                 agg_df, populations,
                 agravo_name=name,
@@ -6811,8 +6905,10 @@ def run_pipeline(input_file, populations, output_file,
                 base_hist_years=BASE_HIST_YEARS,
                 use_mle=True,
                 monitor_year=monitor_year,
-                denominadores=(None if name == 'Todos os atendimentos' or not _denom
-                               or not USAR_PROPORCAO else _denom),
+                denominadores=(None if _tipo is None else
+                               (_denom if _tipo == 'total' else _denom_ex)),
+                ajuste_nivel=(_tipo == 'sem_arbo' and AJUSTE_NIVEL),
+                denominador_tipo=_tipo,
             )
             all_channels[name] = ch
 
@@ -6821,7 +6917,7 @@ def run_pipeline(input_file, populations, output_file,
 
         # Salvar params congelados para runs incrementais futuros
         _save_channel_state(all_channels, _channel_state_path, BASE_HIST_YEARS, _mon_year,
-                            denominador=_denom)
+                            denominador=_denom, denominador_ex=_denom_ex)
 
     # v0.3.7: as SE do ano monitorado que ainda não fecharam ficam sem observado e sem
     # zona; a faixa vai até a SE 52 (projetada na família proporção).
