@@ -6369,11 +6369,15 @@ def cid_to_sinan(cid_str):
 
     import re
     code = cid_str.strip().upper()
-    m = re.search(r'\b([A-Z]\d{2}(?:\.\d{1,2})?)', code)
+    # A subcategoria vem com ou sem ponto: 'A92.0' (CID-10 impresso) ou 'A920'
+    # (Maestro/IDS, UPA e APS). Sem aceitar a forma sem ponto, as chaves de
+    # subcategoria do SINAN_MAP (A92.0, A92.8, A69.2, P35.0, U07.1, U07.2) nunca
+    # casavam com o dado de Rio Claro e caíam em 'Outros'.
+    m = re.search(r'\b([A-Z]\d{2})(?:\.?(\d{1,2}))?', code)
     if not m:
         return 'Outros'
 
-    code = m.group(1)
+    code = m.group(1) + (f'.{m.group(2)}' if m.group(2) else '')
 
     # Tentar match exato, depois sem decimal, depois só 3 chars
     if code in SINAN_MAP:
@@ -6537,14 +6541,21 @@ def run_pipeline(input_file, populations, output_file,
     agg_all = aggregate_raw_data(df_proc, col_date, col_cid, col_qty, group_by='all')
     results.update(agg_all)
 
-    if not use_desc_fallback:
+    def _agregar_por_codigo(dfx):
+        """Capítulos, SINAN, top-N CIDs e síndromes de dfx (caminho com código CID).
+
+        Função para poder ser chamada duas vezes no modo incremental: com o ano
+        monitorado (df_proc) e, para agravo que não está no channel_state.json,
+        com a história completa (df) — sem isso o agravo novo nasce sem faixa.
+        """
+        results = {}
         # Caminho normal: tem códigos CID → capítulos e SINAN
         if agravos in ('all', 'chapters') or (isinstance(agravos, str) and agravos.startswith('top')):
-            agg_ch = aggregate_raw_data(df_proc, col_date, 'cid_codigo', col_qty, group_by='chapter')
+            agg_ch = aggregate_raw_data(dfx, col_date, 'cid_codigo', col_qty, group_by='chapter')
             results.update(agg_ch)
 
         if agravos in ('all', 'sinan'):
-            agg_sinan = aggregate_raw_data(df_proc, col_date, 'cid_codigo', col_qty, group_by='sinan')
+            agg_sinan = aggregate_raw_data(dfx, col_date, 'cid_codigo', col_qty, group_by='sinan')
             # Prefixar com "SINAN: " para identificação no dashboard
             agg_sinan = {f"SINAN: {k}": v for k, v in agg_sinan.items()}
             results.update(agg_sinan)
@@ -6557,8 +6568,8 @@ def run_pipeline(input_file, populations, output_file,
             # Em modo incremental, usar df completo (todos os anos) para selecionar
             # os top CIDs — garante que canais históricos (ex: A90 com pico em 2024)
             # não desaparecem em anos de baixo volume. A agregação dos dados continua
-            # usando df_proc (ano monitorado apenas). Fix: bug A90 2026 = 0. [ekokubun]
-            _df_for_topn = df if _incremental else df_proc
+            # usando dfx (no cron, o ano monitorado). Fix: bug A90 2026 = 0. [ekokubun]
+            _df_for_topn = df if _incremental else dfx
             top_cids = (volume_por(_df_for_topn, 'cid_codigo', col_qty)
                         .sort_values(ascending=False)
                         .head(n))
@@ -6572,7 +6583,7 @@ def run_pipeline(input_file, populations, output_file,
             for cid_code in top_cids.index:
                 if pd.isna(cid_code) or cid_code is None:
                     continue
-                df_cid = df_proc[df_proc['cid_codigo'] == cid_code].copy()
+                df_cid = dfx[dfx['cid_codigo'] == cid_code].copy()
                 desc = df_cid[col_cid].mode().iloc[0] if len(df_cid) > 0 else cid_code
                 # Se desc == cid_code (CSV histórico sem descrição), enriquecer via DATASUS
                 if desc == cid_code and cid_code in _code_to_desc:
@@ -6582,13 +6593,13 @@ def run_pipeline(input_file, populations, output_file,
                 results[name] = agg
 
         # ── Síndromes e sentinelas de saúde coletiva ──────────────────
-        if agravos == 'all' and 'cid_codigo' in df_proc.columns:
+        if agravos == 'all' and 'cid_codigo' in dfx.columns:
             for syn_name, syn_prefixes in SYNDROME_DEFS.items():
-                mask = df_proc['cid_codigo'].apply(
+                mask = dfx['cid_codigo'].apply(
                     lambda x: any(str(x).startswith(p) for p in syn_prefixes)
                     if pd.notna(x) else False
                 )
-                df_syn = df_proc[mask]
+                df_syn = dfx[mask]
                 if len(df_syn) > 0:
                     agg_syn = contar_casos(df_syn, col_qty)
                     if len(agg_syn) > 0 and agg_syn['casos'].sum() > 0:
@@ -6596,7 +6607,10 @@ def run_pipeline(input_file, populations, output_file,
             syn_ct = sum(1 for k in results if k in SYNDROME_DEFS)
             if syn_ct > 0:
                 print(f"   → {syn_ct} síndromes/sentinelas computadas")
+        return results
 
+    if not use_desc_fallback:
+        results.update(_agregar_por_codigo(df_proc))
     else:
         # Fallback: poucos códigos CID → usar descrições + palavras-chave
         print(f"   Usando fallback por descrição...")
@@ -6743,20 +6757,41 @@ def run_pipeline(input_file, populations, output_file,
                 all_channels[output_name] = ch
 
         # 2. Adicionar canais genuinamente novos (em 2026 mas não no state)
+        #    v0.3.9: o agravo novo é estimado com a HISTÓRIA COMPLETA do CSV (df), não
+        #    só com o ano monitorado (df_proc). Antes ele nascia com years=[ano] e sem
+        #    faixa nenhuma (ex.: 'SINAN: Febre Q' na APS). Não é gravado no
+        #    channel_state.json: refaz a cada execução (bootstrap com semente fixa,
+        #    então dá o mesmo resultado enquanto a história não muda) e entra no
+        #    state na próxima estimação completa.
         _state_codes = {sn.split(' - ')[0].strip() for sn in _state_channels}
-        for rname, agg_df in results.items():
-            rcode = rname.split(' - ')[0].strip()
-            if rname not in all_channels and rcode not in _state_codes:
-                print(f"   ⚡ Novo agravo '{rname}' — computando...")
-                agg_df = agg_df[~agg_df['ano'].isin(EXCLUDED_YEARS)].copy()
-                if len(agg_df) > 0:
-                    ch = compute_endemic_channel(
-                        agg_df, populations, agravo_name=rname,
-                        leave_one_out=False, base_hist_years=BASE_HIST_YEARS,
-                        use_mle=True, monitor_year=_mon_year,
-                        denominadores=(None if rname == 'Todos os atendimentos'
-                                       or not _denom or not USAR_PROPORCAO else _denom))
-                    all_channels[rname] = ch
+        _novos = [rn for rn in results
+                  if rn not in all_channels and rn.split(' - ')[0].strip() not in _state_codes]
+        _hist_novos = {}
+        if _novos and not use_desc_fallback:
+            _hist_all = _agregar_por_codigo(df)
+            _hist_by_code = {k.split(' - ')[0].strip(): v for k, v in _hist_all.items()}
+            for rn in _novos:
+                h = _hist_all.get(rn)
+                if h is None:
+                    h = _hist_by_code.get(rn.split(' - ')[0].strip())
+                if h is not None:
+                    _hist_novos[rn] = h
+        _base_novos = _state.get('base_hist_years') or BASE_HIST_YEARS
+        for rname in _novos:
+            agg_df = _hist_novos.get(rname, results[rname])
+            if rname in _hist_novos:
+                print(f"   ⚡ Novo agravo '{rname}' — computando com a história completa...")
+            else:
+                print(f"   ⚡ Novo agravo '{rname}' — computando (só o ano monitorado)...")
+            agg_df = agg_df[~agg_df['ano'].isin(EXCLUDED_YEARS)].copy()
+            if len(agg_df) > 0:
+                ch = compute_endemic_channel(
+                    agg_df, populations, agravo_name=rname,
+                    leave_one_out=False, base_hist_years=_base_novos,
+                    use_mle=True, monitor_year=_mon_year,
+                    denominadores=(None if rname == 'Todos os atendimentos'
+                                   or not _denom or not USAR_PROPORCAO else _denom))
+                all_channels[rname] = ch
 
         print(f"   {len(all_channels)} canais atualizados (sem MLE/MC — params congelados)")
 
